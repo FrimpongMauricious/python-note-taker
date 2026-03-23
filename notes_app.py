@@ -7,10 +7,13 @@ HCI Principles demonstrated:
   2. Error Prevention              — empty / overlength validation before commit
   3. Feedback                      — hover effects, confirmation dialogs, banners
   4. Recognition Rather than Recall — every control has a clear text label
-  5. User Control and Freedom      — edit or delete any note, with undo-safety confirmation
+  5. User Control and Freedom      — full undo/redo (Ctrl+Z / Ctrl+Y) for all
+                                     add, edit, and delete actions; buttons grey
+                                     out when history is empty (affordance)
   6. Minimalist Design (bonus)     — generous whitespace, only essential elements
 """
 
+import copy
 import tkinter as tk
 from tkinter import font as tkfont
 
@@ -76,12 +79,14 @@ LIGHT_THEME = {
     # top notification banner (vivid, same in both themes)
     "notif_add_bg":        "#388E3C",   # green  — note added
     "notif_del_bg":        "#C62828",   # red    — note deleted
+    "notif_undo_bg":       "#1565C0",   # blue   — undo / redo
     "notif_fg":            "#FFFFFF",
     # misc
     "separator":           "#DCDCE0",
     "status_idle_fg":      "#808090",
     "status_ok_fg":        "#2E7D32",
     "status_err_fg":       "#C62828",
+    "undo_disabled_fg":    "#C0C0CC",   # greyed text for disabled undo/redo buttons
 }
 
 DARK_THEME = {
@@ -142,16 +147,81 @@ DARK_THEME = {
     # top notification banner (vivid, same in both themes)
     "notif_add_bg":        "#388E3C",   # green
     "notif_del_bg":        "#C62828",   # red
+    "notif_undo_bg":       "#1565C0",   # blue   — undo / redo
     "notif_fg":            "#FFFFFF",
     # misc
     "separator":           "#313244",
     "status_idle_fg":      "#6C7086",
     "status_ok_fg":        "#A6E3A1",
     "status_err_fg":       "#F38BA8",
+    "undo_disabled_fg":    "#45475A",   # greyed text for disabled undo/redo buttons
 }
 
 MAX_TITLE_LEN = 80
 MAX_BODY_LEN  = 500
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Tooltip — lightweight hover popup (no third-party deps)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class Tooltip:
+    """
+    Shows a small popup label near the widget on mouse-enter and hides it on
+    mouse-leave.  Call .set_text(str) to change the message at any time.
+    Pass text=None (or empty string) to suppress the tooltip entirely.
+    """
+
+    _PAD   = 6    # inner padding (px)
+    _DELAY = 400  # ms before tooltip appears
+
+    def __init__(self, widget, text=""):
+        self._widget  = widget
+        self._text    = text
+        self._win     = None   # the Toplevel popup
+        self._job     = None   # pending after() id
+
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._cancel,   add="+")
+        widget.bind("<ButtonPress>", self._cancel, add="+")
+
+    def set_text(self, text):
+        self._text = text
+        if self._win:
+            self._win.destroy()
+            self._win = None
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        if self._text:
+            self._job = self._widget.after(self._PAD * 10 + self._DELAY,
+                                           self._show)
+
+    def _cancel(self, _event=None):
+        if self._job:
+            self._widget.after_cancel(self._job)
+            self._job = None
+        if self._win:
+            self._win.destroy()
+            self._win = None
+
+    def _show(self):
+        if not self._text:
+            return
+        w = self._widget
+        x = w.winfo_rootx() + w.winfo_width() // 2
+        y = w.winfo_rooty() + w.winfo_height() + 4
+        self._win = tw = tk.Toplevel(w)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tw.attributes("-topmost", True)
+        lbl = tk.Label(
+            tw, text=self._text, justify="left",
+            background="#FFFDE7", foreground="#333333",
+            relief=tk.SOLID, borderwidth=1,
+            font=("Segoe UI", 9), padx=self._PAD, pady=self._PAD - 2,
+        )
+        lbl.pack()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -176,6 +246,11 @@ class App(tk.Tk):
         self.dark_mode      = False
         self.theme          = LIGHT_THEME
         self._notif_job     = None   # holds the after() id for banner auto-hide
+
+        # ── Undo / Redo history ───────────────────────────────────────────── #
+        # Each entry: {"notes": <deep copy of self.notes>, "label": <action str>}
+        self._undo_stack    = []
+        self._redo_stack    = []
 
         # ── Fonts ────────────────────────────────────────────────────────── #
         fams = tkfont.families()
@@ -239,6 +314,48 @@ class App(tk.Tk):
         )
         self.lbl_title.grid(row=0, column=0, sticky="w", padx=(16, 0))
 
+        # Undo button — disabled until there is history to revert
+        # Icon: ↺ (U+21BA, anticlockwise open circle arrow — standard undo icon)
+        self.btn_undo = tk.Button(
+            self.frm_header, text="\u21ba",
+            font=tkfont.Font(family="Segoe UI Symbol", size=14),
+            bg=t["edit_btn_bg"], fg=t["edit_btn_fg"],
+            disabledforeground=t["undo_disabled_fg"],
+            activebackground=t["edit_btn_hover"], activeforeground=t["edit_btn_fg"],
+            relief=tk.FLAT, cursor="", padx=8, pady=5,
+            state=tk.DISABLED,
+            command=self.undo,
+        )
+        self.btn_undo.grid(row=0, column=1, sticky="e", padx=(0, 2), pady=8)
+        self.btn_undo.bind(
+            "<Enter>",
+            lambda e: self.btn_undo.config(bg=self.theme["edit_btn_hover"])
+                      if self.btn_undo["state"] != tk.DISABLED else None,
+        )
+        self.btn_undo.bind("<Leave>", lambda e: self.btn_undo.config(bg=self.theme["edit_btn_bg"]))
+        self._tooltip_undo = Tooltip(self.btn_undo, "")
+
+        # Redo button — disabled until something has been undone
+        # Icon: ↻ (U+21BB, clockwise open circle arrow — standard redo icon)
+        self.btn_redo = tk.Button(
+            self.frm_header, text="\u21bb",
+            font=tkfont.Font(family="Segoe UI Symbol", size=14),
+            bg=t["edit_btn_bg"], fg=t["edit_btn_fg"],
+            disabledforeground=t["undo_disabled_fg"],
+            activebackground=t["edit_btn_hover"], activeforeground=t["edit_btn_fg"],
+            relief=tk.FLAT, cursor="", padx=8, pady=5,
+            state=tk.DISABLED,
+            command=self.redo,
+        )
+        self.btn_redo.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=8)
+        self.btn_redo.bind(
+            "<Enter>",
+            lambda e: self.btn_redo.config(bg=self.theme["edit_btn_hover"])
+                      if self.btn_redo["state"] != tk.DISABLED else None,
+        )
+        self.btn_redo.bind("<Leave>", lambda e: self.btn_redo.config(bg=self.theme["edit_btn_bg"]))
+        self._tooltip_redo = Tooltip(self.btn_redo, "")
+
         self.btn_toggle = tk.Button(
             self.frm_header, text=" \u263e  Dark Mode",
             font=self.f_label, bg=t["toggle_bg"], fg=t["toggle_fg"],
@@ -246,7 +363,7 @@ class App(tk.Tk):
             relief=tk.FLAT, cursor="hand2", padx=14, pady=7,
             command=self.toggle_dark_mode,
         )
-        self.btn_toggle.grid(row=0, column=1, sticky="e", padx=(0, 16), pady=8)
+        self.btn_toggle.grid(row=0, column=3, sticky="e", padx=(0, 16), pady=8)
         self._bind_hover(self.btn_toggle, "toggle_bg", "toggle_hover")
 
         # ── Row 1: Notification banner (hidden until triggered) ───────────── #
@@ -405,6 +522,15 @@ class App(tk.Tk):
         )
         self.lbl_status.grid(row=0, column=0, sticky="ew")
 
+        # ── Keyboard shortcuts (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z) ──────────── #
+        # Check focus so Text widgets keep their native per-widget undo intact.
+        self.bind("<Control-z>", lambda e: self.undo()
+                  if not isinstance(self.focus_get(), tk.Text) else None)
+        self.bind("<Control-y>", lambda e: self.redo()
+                  if not isinstance(self.focus_get(), tk.Text) else None)
+        self.bind("<Control-Z>", lambda e: self.redo()
+                  if not isinstance(self.focus_get(), tk.Text) else None)
+
         self.refresh_notes_list()
 
     # ── Notification banner ───────────────────────────────────────────────── #
@@ -423,7 +549,9 @@ class App(tk.Tk):
             self._notif_job = None
 
         t      = self.theme
-        bg_key = "notif_add_bg" if notif_type == "add" else "notif_del_bg"
+        bg_key = {"add": "notif_add_bg", "delete": "notif_del_bg", "undo": "notif_undo_bg"}.get(
+            notif_type, "notif_add_bg"
+        )
         bg     = t[bg_key]
         fg     = t["notif_fg"]
 
@@ -495,6 +623,74 @@ class App(tk.Tk):
     def _mousewheel(self, event):
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
+    # ── Undo / Redo ───────────────────────────────────────────────────────── #
+
+    def _push_undo(self, label):
+        """
+        Snapshot the current notes list onto the undo stack before any mutating
+        action, then clear the redo stack (a new action invalidates undone future).
+        HCI — User Control and Freedom: every destructive/mutating action is reversible.
+        """
+        self._undo_stack.append({"notes": copy.deepcopy(self.notes), "label": label})
+        self._redo_stack.clear()
+        self._update_undo_redo_buttons()
+
+    def undo(self):
+        """
+        Restore the most recently saved snapshot.
+        HCI — User Control and Freedom: Ctrl+Z reverses the last action.
+        HCI — Visibility of System Status: blue banner announces what was undone.
+        """
+        if not self._undo_stack:
+            return
+        entry = self._undo_stack.pop()
+        # Push current state onto redo stack so the action can be reapplied
+        self._redo_stack.append({"notes": copy.deepcopy(self.notes), "label": entry["label"]})
+        self.notes = entry["notes"]
+        self.refresh_notes_list()
+        msg = f'\u21a9  Undone: {entry["label"]}'
+        self.update_status(msg, "idle")
+        self._show_notification(msg, "undo")
+        self._update_undo_redo_buttons()
+
+    def redo(self):
+        """
+        Reapply the most recently undone action.
+        HCI — User Control and Freedom: Ctrl+Y / Ctrl+Shift+Z re-applies undone work.
+        """
+        if not self._redo_stack:
+            return
+        entry = self._redo_stack.pop()
+        self._undo_stack.append({"notes": copy.deepcopy(self.notes), "label": entry["label"]})
+        self.notes = entry["notes"]
+        self.refresh_notes_list()
+        msg = f'\u21aa  Redone: {entry["label"]}'
+        self.update_status(msg, "idle")
+        self._show_notification(msg, "undo")
+        self._update_undo_redo_buttons()
+
+    def _update_undo_redo_buttons(self):
+        """
+        Enable or disable undo/redo buttons to reflect available history.
+        HCI — Affordance: a greyed-out button communicates an unavailable action
+        without requiring the user to try it and fail.
+        """
+        if self._undo_stack:
+            top = self._undo_stack[-1]["label"]
+            self.btn_undo.config(state=tk.NORMAL, cursor="hand2")
+            self.btn_undo.config(text=f" \u21a9  Undo: {top[:22]}" if len(top) <= 22
+                                 else f" \u21a9  Undo: {top[:22]}\u2026")
+        else:
+            self.btn_undo.config(state=tk.DISABLED, cursor="", text=" \u21a9  Undo")
+
+        if self._redo_stack:
+            top = self._redo_stack[-1]["label"]
+            self.btn_redo.config(state=tk.NORMAL, cursor="hand2")
+            self.btn_redo.config(text=f" \u21aa  Redo: {top[:22]}" if len(top) <= 22
+                                 else f" \u21aa  Redo: {top[:22]}\u2026")
+        else:
+            self.btn_redo.config(state=tk.DISABLED, cursor="", text=" \u21aa  Redo")
+
     # ── Core actions ─────────────────────────────────────────────────────── #
 
     def add_note(self):
@@ -527,7 +723,8 @@ class App(tk.Tk):
             )
             return
 
-        # Commit
+        # Commit — snapshot state first so the add can be undone
+        self._push_undo(f'Added "{title}"')
         self.notes.append({"title": title, "body": body})
         self.refresh_notes_list()
 
@@ -595,7 +792,7 @@ class App(tk.Tk):
         display = (note_title[:40] + "...") if len(note_title) > 40 else note_title
         tk.Label(
             dlg,
-            text=f'Are you sure you want to delete\n"{display}"?\n\nThis action cannot be undone.',
+            text=f'Are you sure you want to delete\n"{display}"?\n\nYou can undo this with Ctrl+Z.',
             font=self.f_label, bg=t["dialog_bg"], fg=t["note_fg"],
             anchor="center", justify="center",
         ).grid(row=2, column=0, sticky="ew", padx=24, pady=(14, 10))
@@ -648,6 +845,7 @@ class App(tk.Tk):
         # Act on the answer after dialog is gone
         if confirmed["value"] and 0 <= index < len(self.notes):
             removed = self.notes[index]["title"]
+            self._push_undo(f'Deleted "{removed}"')
             self.notes.pop(index)
             self.refresh_notes_list()
             msg = f'Note "{removed}" deleted.'
@@ -752,6 +950,7 @@ class App(tk.Tk):
                 self.update_status("Content cannot be empty.", "error"); return
             if len(new_body) > MAX_BODY_LEN:
                 self.update_status(f"Content exceeds {MAX_BODY_LEN} characters.", "error"); return
+            self._push_undo(f'Edited "{note["title"]}"')
             self.notes[index] = {"title": new_title, "body": new_body}
             self.refresh_notes_list()
             msg = f'Note "{new_title}" updated successfully.'
@@ -847,7 +1046,7 @@ class App(tk.Tk):
           col 0 — row number
           col 1 — title (bold) + body preview
           col 2 — Edit button
-          col 3 — Delete (×) button
+          col 3 — Delete (🗑) button
         """
         t = self.theme
 
@@ -894,7 +1093,7 @@ class App(tk.Tk):
 
         # Delete button
         btn_del = tk.Button(
-            row, text="  \u00d7  ",
+            row, text="  \U0001f5d1  ",
             font=self.f_btn, bg=bg, fg=t["delete_fg"],
             activebackground=bg, activeforeground=t["delete_hover_fg"],
             relief=tk.FLAT, cursor="hand2",
@@ -949,6 +1148,16 @@ class App(tk.Tk):
         # Header
         self.frm_header.config(bg=t["header_bg"])
         self.lbl_title.config(bg=t["header_bg"], fg=t["title_fg"])
+        self.btn_undo.config(
+            bg=t["edit_btn_bg"], fg=t["edit_btn_fg"],
+            disabledforeground=t["undo_disabled_fg"],
+            activebackground=t["edit_btn_hover"],
+        )
+        self.btn_redo.config(
+            bg=t["edit_btn_bg"], fg=t["edit_btn_fg"],
+            disabledforeground=t["undo_disabled_fg"],
+            activebackground=t["edit_btn_hover"],
+        )
         self.btn_toggle.config(
             bg=t["toggle_bg"], fg=t["toggle_fg"],
             activebackground=t["toggle_hover"], activeforeground=t["toggle_fg"],
